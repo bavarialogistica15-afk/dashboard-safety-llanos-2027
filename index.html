@@ -122,8 +122,9 @@ const URLS={"vv27": "https://script.google.com/macros/s/AKfycbztjc5I61zYsPpuFMRu
 const MESES=['Enero','Febrero','Marzo','Abril','Mayo','Junio','Julio','Agosto','Septiembre','Octubre','Noviembre','Diciembre'];
 const SYMS=['>=','<=','>','<'],SL={'>=':'≥','<=':'≤','>':'>','<':'<','':'—'};
 const own=(o,k)=>Object.prototype.hasOwnProperty.call(o,k);
+const ES_EXEC=u=>/^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test(u||'');
 const ST=ALL.map(c=>{let O={},P={},url=URLS[c.store]||'';
-  try{O=JSON.parse(localStorage.getItem('dash_'+c.store+'_O')||'{}');P=JSON.parse(localStorage.getItem('dash_'+c.store+'_P')||'{}');url=localStorage.getItem('dash_'+c.store+'_url')||url}catch(e){}
+  try{O=JSON.parse(localStorage.getItem('dash_'+c.store+'_O')||'{}');P=JSON.parse(localStorage.getItem('dash_'+c.store+'_P')||'{}');const g=localStorage.getItem('dash_'+c.store+'_url')||'';if(ES_EXEC(g))url=g}catch(e){}
   return{cfg:c,O:O,P:P,url:url,saving:false,saveT:null,seq:0,last:['Modo local','']}});
 let cur=0,S,CFG,STORE,B,TAGS,O,pending;
 let mes=0,vista='mes',rgFiltro='todos',dirty=false,fText='',fEmp='todas';
@@ -254,14 +255,24 @@ function showHelp(){document.getElementById('helpModal').classList.add('show')}
 
 /* ---------- Google Sheets (JSONP) ---------- */
 function status(msg,cls,s){s=s||S;s.last=[msg,cls||''];if(s!==S)return;const el=document.getElementById('syncStatus');el.textContent=msg;el.className=cls||''}
-function conectar(){const u=prompt('Pega la URL de Apps Script de '+CFG.center+' (termina en /exec):',S.url||'');if(u===null)return;S.url=u.trim();try{localStorage.setItem('dash_'+STORE+'_url',S.url)}catch(e){}startS(S)}
-function jsonp(url,params,ok,fail){const cb='cb_'+Date.now()+'_'+Math.floor(Math.random()*1e6);const el=document.createElement('script');
-  const to=setTimeout(()=>{clean();fail&&fail('timeout')},25000);function clean(){clearTimeout(to);delete window[cb];el.remove()}
+function conectar(){const u=prompt('Pega la URL de Apps Script de '+CFG.center+' (termina en /exec):',S.url||'');if(u===null)return;if(!ES_EXEC(u.trim())){toast('Esa no es la URL de Apps Script: debe empezar por https://script.google.com/macros/s/ y terminar en /exec');return}S.url=u.trim();try{localStorage.setItem('dash_'+STORE+'_url',S.url)}catch(e){}startS(S)}
+function jsonpRaw(url,params,ok,fail){const cb='cb_'+Date.now()+'_'+Math.floor(Math.random()*1e6);const el=document.createElement('script');
+  const to=setTimeout(()=>{clean();fail&&fail('timeout')},40000);function clean(){clearTimeout(to);delete window[cb];el.remove()}
   window[cb]=j=>{clean();ok(j)};el.onerror=()=>{clean();fail&&fail('error')};
   el.src=url+(url.includes('?')?'&':'?')+'callback='+cb+'&'+params+'&t='+Date.now();document.head.appendChild(el)}
 const hora=()=>new Date().toLocaleTimeString('es-CO',{hour:'2-digit',minute:'2-digit'});
+// Primero se pide sin cookies (fetch anónimo): evita fallos cuando el navegador tiene varias cuentas de Google abiertas.
+// Si el navegador no lo permite, se usa JSONP. Si la URL guardada con 🔗 Conectar falla, se vuelve a la URL incluida en la página.
+function viaFetch(url,params){if(!window.fetch||!window.AbortController)return Promise.reject(new Error('sin fetch'));
+  const c=new AbortController(),to=setTimeout(()=>c.abort(),40000);
+  return fetch(url+(url.includes('?')?'&':'?')+params+'&t='+Date.now(),{credentials:'omit',redirect:'follow',signal:c.signal})
+    .then(r=>{if(!r.ok)throw new Error('http '+r.status);return r.json()}).then(j=>{clearTimeout(to);return j},e=>{clearTimeout(to);throw e})}
+function pedir1(url,params){return viaFetch(url,params).catch(()=>new Promise((ok,fail)=>jsonpRaw(url,params,ok,fail)))}
+function pedir(s,params,ok,fail){const fijo=URLS[s.cfg.store]||'';
+  pedir1(s.url,params).catch(e=>{if(fijo&&fijo!==s.url)return pedir1(fijo,params).then(j=>{s.url=fijo;try{localStorage.removeItem('dash_'+s.cfg.store+'_url')}catch(x){}return j});throw e})
+    .then(ok,e=>{fail&&fail(e)})}
 function cargar(s){if(!s.url)return;const seq=s.seq;
-  jsonp(s.url,'action=load',j=>{if(!j||!j.ok||!(j.datos||j.grid)){status('⚠ Error al leer'+(j&&j.error?': '+j.error:''),'err',s);return}
+  pedir(s,'action=load',j=>{if(!j||!j.ok||!(j.datos||j.grid)){status('⚠ Error al leer'+(j&&j.error?': '+j.error:''),'err',s);return}
     if(seq!==s.seq||s.saving)return;            // hubo un guardado mientras se leía: se descarta esta lectura
     const store=s.cfg.store,pre=store+'|',BB=s.cfg.blocks;let n=0;
     const put=(kk,v)=>{if(own(s.P,kk))return;if(!own(s.O,kk)||s.O[kk]!==v){s.O[kk]=v;n++}};
@@ -278,7 +289,7 @@ function flush(s){if(s.saving||!s.url)return;const keys=Object.keys(s.P);if(!key
   const store=s.cfg.store,batch={};let len=0,sent=[];
   for(const k of keys){const v=s.P[k];const piece=encodeURIComponent(JSON.stringify(store+'|'+k)+':'+JSON.stringify(v)).length+6;if(len+piece>1500&&sent.length)break;batch[store+'|'+k]=v;sent.push([k,v]);len+=piece}
   s.saving=true;s.seq++;
-  jsonp(s.url,'action=save&datos='+encodeURIComponent(JSON.stringify(batch)),j=>{s.saving=false;
+  pedir(s,'action=save&datos='+encodeURIComponent(JSON.stringify(batch)),j=>{s.saving=false;
     if(j&&j.ok){sent.forEach(([k,v])=>{if(s.P[k]===v)delete s.P[k]});persist(s);
       if(Object.keys(s.P).length)flush(s);else status('✓ Guardado '+hora(),'ok',s)}
     else status('⚠ Error al guardar (se reintentará)'+(j&&j.error?': '+j.error:''),'err',s)},()=>{s.saving=false;status('⚠ Sin conexión (se reintentará)','err',s)})}
